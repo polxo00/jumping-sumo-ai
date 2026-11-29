@@ -1,0 +1,15 @@
+# Python
+venv/
+__pycache__/
+*.pyc
+
+# Downloaded models (fetched automatically on first use)
+models/
+.ultralytics/
+
+# Self-signed HTTPS certificate + private key, generated per machine
+certs/
+# Your flat's map, room names and camera thumbnails
+maps/
+# Saved camera images
+captures/

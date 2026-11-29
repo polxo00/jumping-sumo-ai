@@ -1,0 +1,7 @@
+bleak
+opencv-python
+numpy
+ultralytics
+mediapipe
+aiohttp
+cryptography

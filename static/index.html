@@ -1,0 +1,450 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>Jumping Sumo</title>
+<style>
+  :root {
+    --bg: #0f1115; --panel: #171a21; --panel2: #1e222b; --line: #2a2f3a;
+    --text: #e8eaf0; --muted: #8b93a5; --accent: #4f8cff; --ok: #35c48b; --warn: #f5a524; --bad: #f2555a;
+    --radius: 12px;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: var(--text);
+    font: 14px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  button { font: inherit; color: inherit; cursor: pointer; }
+  .app { display: grid; grid-template-columns: minmax(0, 1fr) 350px; gap: 16px; padding: 16px; min-height: 100vh; }
+  @media (max-width: 900px) { .app { grid-template-columns: 1fr; } }
+
+  header { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; flex-wrap: wrap; }
+  h1 { font-size: 18px; margin: 0; font-weight: 650; letter-spacing: .2px; }
+  .pill { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px;
+    background: var(--panel2); border: 1px solid var(--line); color: var(--muted); font-size: 12.5px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--bad); }
+  .on .dot { background: var(--ok); box-shadow: 0 0 0 3px rgba(53,196,139,.18); }
+  .spacer { flex: 1; }
+
+  .main { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+  .video { position: relative; aspect-ratio: 4 / 3; max-height: 62vh; background: #000; border-radius: var(--radius);
+    overflow: hidden; border: 1px solid var(--line); display: grid; place-items: center; }
+  .video img { width: 100%; height: 100%; object-fit: contain; display: block; }
+  .hud { position: absolute; left: 12px; bottom: 12px; display: flex; gap: 8px; flex-wrap: wrap; }
+  .hud .pill { background: rgba(15,17,21,.75); backdrop-filter: blur(6px); color: var(--text); }
+  .keys { color: var(--muted); font-size: 12.5px; }
+  kbd { background: var(--panel2); border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 5px;
+    padding: 0 5px; font: 12px ui-monospace, Consolas, monospace; color: var(--text); }
+
+  aside { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px; }
+  .card h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted);
+    margin: 0 0 10px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+  .card h2 .spacer { flex: 1; }
+
+  .battery { display: flex; align-items: center; gap: 10px; }
+  .bar { flex: 1; height: 8px; border-radius: 99px; background: var(--panel2); overflow: hidden; }
+  .bar > div { height: 100%; width: 0; background: var(--ok); transition: width .4s, background .4s; }
+
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .btn { background: var(--panel2); border: 1px solid var(--line); border-radius: 10px; padding: 9px 10px;
+    text-align: left; transition: background .15s, border-color .15s, transform .08s; }
+  .btn:hover { border-color: #3a4150; }
+  .btn:active { transform: scale(.98); }
+  .btn.active { background: rgba(79,140,255,.14); border-color: var(--accent); }
+  .btn small { display: block; color: var(--muted); font-size: 11.5px; }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; text-align: center; }
+  .btn.danger { background: rgba(242,85,90,.14); border-color: rgba(242,85,90,.5); text-align: center; }
+  .btn.small { padding: 5px 9px; font-size: 12.5px; text-align: center; }
+  .row { display: flex; gap: 8px; }
+  .row > * { flex: 1; text-align: center; }
+  .hidden { display: none !important; }
+
+  .drive { display: grid; grid-template-columns: 150px 1fr; gap: 14px; align-items: center; }
+  .stick { width: 150px; height: 150px; border-radius: 50%; background: radial-gradient(circle, #232834 0%, #191c23 70%);
+    border: 1px solid var(--line); position: relative; touch-action: none; user-select: none; }
+  .stick::before, .stick::after { content: ""; position: absolute; background: var(--line); }
+  .stick::before { left: 50%; top: 14px; bottom: 14px; width: 1px; }
+  .stick::after { top: 50%; left: 14px; right: 14px; height: 1px; }
+  .knob { position: absolute; width: 54px; height: 54px; border-radius: 50%; left: 48px; top: 48px;
+    background: var(--accent); box-shadow: 0 6px 18px rgba(79,140,255,.35); z-index: 1; transition: transform .12s; }
+  .stick.drag .knob { transition: none; }
+  label.slider { display: block; color: var(--muted); font-size: 12.5px; }
+  input[type=range] { width: 100%; accent-color: var(--accent); }
+
+  .mapwrap { position: relative; height: 300px; background: #12151b; border-radius: 10px; border: 1px solid var(--line); }
+  #map { width: 100%; height: 100%; display: block; }
+  .maphint { position: absolute; inset: 0; display: grid; place-items: center; color: var(--muted); font-size: 13px;
+    text-align: center; padding: 20px; pointer-events: none; }
+  .legend { display: flex; gap: 12px; flex-wrap: wrap; color: var(--muted); font-size: 12px; margin-top: 8px; }
+  .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 5px; vertical-align: -1px; }
+
+  .rooms { display: flex; flex-direction: column; gap: 6px; }
+  .room { display: flex; align-items: center; gap: 8px; background: var(--panel2); border: 1px solid var(--line);
+    border-radius: 10px; padding: 6px 6px 6px 10px; }
+  .room .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .room .name.unnamed { color: var(--muted); font-style: italic; }
+  .check { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 12.5px; margin-top: 8px; }
+
+  .log { font: 12px/1.5 ui-monospace, Consolas, monospace; color: var(--muted); max-height: 160px; overflow: auto; }
+  .log div { white-space: pre-wrap; }
+  .log b { color: var(--text); font-weight: 500; }
+
+  .modal { position: fixed; inset: 0; background: rgba(0,0,0,.6); display: grid; place-items: center; z-index: 10; padding: 16px; }
+  .modal .box { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 18px;
+    width: min(420px, 100%); display: flex; flex-direction: column; gap: 12px; }
+  .modal h3 { margin: 0; font-size: 16px; }
+  .modal p { margin: 0; color: var(--muted); font-size: 13px; }
+  .modal img { width: 100%; border-radius: 10px; background: #000; aspect-ratio: 4 / 3; object-fit: cover; }
+  .modal input { background: var(--panel2); border: 1px solid var(--line); color: var(--text); border-radius: 10px;
+    padding: 10px; font: inherit; outline: none; }
+  .modal input:focus { border-color: var(--accent); }
+</style>
+</head>
+<body>
+<div class="app">
+  <section class="main">
+    <header>
+      <h1>Jumping Sumo</h1>
+      <span class="pill" id="conn"><span class="dot"></span><span id="connText">Disconnected</span></span>
+      <span class="spacer"></span>
+      <button class="btn small" id="connBtn">Connect</button>
+    </header>
+    <div class="video">
+      <img id="video" src="/video" alt="Drone camera">
+      <div class="hud">
+        <span class="pill" id="fps">0 fps</span>
+        <span class="pill" id="modeHud">Manual</span>
+        <span class="pill" id="postureHud">—</span>
+      </div>
+    </div>
+    <div class="keys">
+      <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> or arrows to drive ·
+      <kbd>Space</kbd> stop · <kbd>J</kbd> long jump · <kbd>H</kbd> high jump ·
+      <kbd>1</kbd><kbd>2</kbd><kbd>3</kbd> posture · <kbd>R</kbd> spin
+    </div>
+
+    <div class="card">
+      <h2>Flat map <span class="spacer"></span>
+        <button class="btn small" id="scanManual">Scan · I drive</button>
+        <button class="btn small" id="scanAuto">Scan · auto explore</button>
+        <button class="btn small danger hidden" id="scanStop">Stop scan</button>
+      </h2>
+      <div class="mapwrap">
+        <canvas id="map"></canvas>
+        <div class="maphint" id="mapHint">No map yet. Press “Scan” and drive around the flat.<br>
+          You can scan again later (e.g. with more doors open) to extend it.</div>
+      </div>
+      <div class="legend">
+        <span><i style="background:#4f8cff"></i>visited places</span>
+        <span><i style="background:#f5a524"></i>not joined to the map yet</span>
+        <span><i style="background:#35c48b"></i>drone</span>
+        <span><i style="background:#f2555a"></i>route</span>
+      </div>
+    </div>
+  </section>
+
+  <aside>
+    <div class="card">
+      <h2>Battery</h2>
+      <div class="battery"><div class="bar"><div id="batBar"></div></div><span id="batText">—</span></div>
+    </div>
+
+    <div class="card">
+      <h2>Mode</h2>
+      <div class="grid2">
+        <button class="btn" data-mode="manual">Manual<small>Keyboard or joystick</small></button>
+        <button class="btn" data-mode="follow">Follow person<small>Jumps at a middle finger</small></button>
+        <button class="btn" data-mode="avoid">Avoid obstacles<small>Drives on its own</small></button>
+        <button class="btn danger" id="stopBtn">Stop everything</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Rooms</h2>
+      <div class="rooms" id="rooms"><div class="keys">Scan the flat to create rooms.</div></div>
+      <label class="check"><input type="checkbox" id="useCamera" checked> Use the camera to correct the route</label>
+      <div class="row" style="margin-top:8px">
+        <button class="btn small" id="addPlace">Save this spot</button>
+        <button class="btn small" id="calibrate">Calibrate turning</button>
+        <button class="btn small danger" id="deleteMap">Delete map</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Driving</h2>
+      <div class="drive">
+        <div class="stick" id="stick"><div class="knob" id="knob"></div></div>
+        <div>
+          <label class="slider">Max speed <span id="maxV">60</span>%
+            <input type="range" id="maxSpeed" min="10" max="100" value="60"></label>
+          <label class="slider" style="margin-top:10px">Max turn <span id="maxT">50</span>%
+            <input type="range" id="maxTurn" min="10" max="100" value="50"></label>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Actions</h2>
+      <div class="row">
+        <button class="btn small" data-cmd='{"type":"jump","kind":"long"}'>Long jump</button>
+        <button class="btn small" data-cmd='{"type":"jump","kind":"high"}'>High jump</button>
+        <button class="btn small" data-cmd='{"type":"animation","name":"spin"}'>Spin</button>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <button class="btn small" data-cmd='{"type":"posture","name":"standing"}'>Standing</button>
+        <button class="btn small" data-cmd='{"type":"posture","name":"jumper"}'>Jumper</button>
+        <button class="btn small" data-cmd='{"type":"posture","name":"kicker"}'>Kicker</button>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <button class="btn small" data-cmd='{"type":"snapshot"}'>Save image</button>
+        <button class="btn small" data-cmd='{"type":"photo"}'>Photo on drone</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Log</h2>
+      <div class="log" id="log"></div>
+    </div>
+  </aside>
+</div>
+
+<div class="modal hidden" id="nameModal">
+  <form class="box" id="nameForm">
+    <h3>Name this room</h3>
+    <p id="nameInfo">The scan found a new area. What is it?</p>
+    <img id="nameThumb" alt="View from this room">
+    <input id="nameInput" placeholder="Kitchen, living room, bedroom…" autocomplete="off" required>
+    <div class="row">
+      <button type="button" class="btn small" id="nameSkip">Later</button>
+      <button type="button" class="btn small danger" id="nameDelete">Not a room</button>
+      <button type="submit" class="btn small primary">Save</button>
+    </div>
+  </form>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let ws, connected = false, lastEvent = 0, status = {}, mapData = null, mapVersion = null, naming = null;
+const skipped = new Set();
+const MODE_NAMES = { manual: "Manual", follow: "Follow person", avoid: "Avoid obstacles",
+  scan: "Scanning", nav: "Going to room", calibrate: "Calibrating" };
+
+function send(obj) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj)); }
+
+function openWs() {
+  ws = new WebSocket(`wss://${location.host}/ws`);
+  ws.onmessage = (e) => { const m = JSON.parse(e.data); if (m.type === "status") render(m); };
+  ws.onclose = () => { render({ connected: false, events: [] }); setTimeout(openWs, 1000); };
+}
+
+function render(s) {
+  status = s;
+  connected = !!s.connected;
+  $("conn").classList.toggle("on", connected);
+  $("connText").textContent = connected ? "Connected" + (s.wifi ? ` · ${s.wifi}` : "") : (s.wifi || "Disconnected");
+  $("connBtn").textContent = connected ? "Disconnect" : "Connect";
+  const b = s.battery;
+  $("batText").textContent = b == null ? "—" : b + "%";
+  $("batBar").style.width = (b ?? 0) + "%";
+  $("batBar").style.background = b == null ? "var(--line)" : b < 15 ? "var(--bad)" : b < 35 ? "var(--warn)" : "var(--ok)";
+  $("fps").textContent = (s.fps ?? 0) + " fps";
+  const mode = s.mode || "manual";
+  $("modeHud").textContent = mode === "nav" ? s.mode_name : (MODE_NAMES[mode] || mode);
+  $("postureHud").textContent = s.alert && s.alert !== "none" ? "⚠ " + s.alert : (s.posture || "—");
+  document.querySelectorAll("[data-mode]").forEach((el) => el.classList.toggle("active", el.dataset.mode === mode));
+  const scanning = mode === "scan";
+  $("scanStop").classList.toggle("hidden", !scanning);
+  $("scanManual").classList.toggle("hidden", scanning);
+  $("scanAuto").classList.toggle("hidden", scanning);
+  for (const ev of s.events || []) {
+    if (ev.id <= lastEvent) continue;
+    lastEvent = ev.id;
+    const d = document.createElement("div");
+    d.innerHTML = `<b>${ev.t}</b> `;
+    d.appendChild(document.createTextNode(ev.text));
+    $("log").prepend(d);
+  }
+  if (s.map_version !== undefined && s.map_version !== mapVersion) { mapVersion = s.map_version; loadMap(); }
+  drawMap();
+  askNames();
+}
+
+// ---------------- map
+async function loadMap() {
+  try { mapData = await (await fetch("/api/map")).json(); } catch { return; }
+  renderRooms();
+  drawMap();
+  askNames();
+}
+
+function renderRooms() {
+  const box = $("rooms");
+  box.innerHTML = "";
+  const rooms = (mapData && mapData.rooms) || [];
+  if (!rooms.length) { box.innerHTML = '<div class="keys">Scan the flat to create rooms.</div>'; return; }
+  for (const r of rooms) {
+    const row = document.createElement("div");
+    row.className = "room";
+    const name = document.createElement("span");
+    name.className = "name" + (r.name ? "" : " unnamed");
+    name.textContent = r.name || "Unnamed room";
+    const go = Object.assign(document.createElement("button"), { className: "btn small primary", textContent: "Go" });
+    go.onclick = () => send({ type: "goto", id: r.id, camera: $("useCamera").checked });
+    const ren = Object.assign(document.createElement("button"), { className: "btn small", textContent: "Rename", title: "Rename" });
+    ren.onclick = () => openNaming(r);
+    const del = Object.assign(document.createElement("button"), { className: "btn small danger", textContent: "×", title: "Delete" });
+    del.onclick = () => { if (confirm(`Delete “${r.name || "Unnamed room"}”?`)) send({ type: "room_delete", id: r.id }); };
+    row.append(name, go, ren, del);
+    box.append(row);
+  }
+}
+
+function askNames() {
+  if (naming || !mapData) return;
+  const id = (status.pending_rooms || []).find((i) => !skipped.has(i));
+  const r = id !== undefined && mapData.rooms.find((x) => x.id === id);
+  if (r) openNaming(r, true);
+}
+
+function openNaming(r, isNew = false) {
+  naming = r;
+  $("nameInfo").textContent = isNew ? "The scan found a new area. What is this room?" : "Rename this room.";
+  $("nameThumb").src = `/api/thumb/${r.node}?v=${Date.now()}`;
+  $("nameInput").value = r.name || "";
+  $("nameModal").classList.remove("hidden");
+  setTimeout(() => $("nameInput").focus(), 50);
+  drawMap();
+}
+function closeNaming() { naming = null; $("nameModal").classList.add("hidden"); drawMap(); }
+$("nameForm").onsubmit = (e) => { e.preventDefault(); send({ type: "room_rename", id: naming.id, name: $("nameInput").value }); closeNaming(); };
+$("nameSkip").onclick = () => { skipped.add(naming.id); send({ type: "room_skip", id: naming.id }); closeNaming(); };
+$("nameDelete").onclick = () => { send({ type: "room_delete", id: naming.id }); closeNaming(); };
+
+function drawMap() {
+  const cv = $("map"), ctx = cv.getContext("2d");
+  const W = cv.clientWidth, H = cv.clientHeight, dpr = devicePixelRatio || 1;
+  if (cv.width !== W * dpr || cv.height !== H * dpr) { cv.width = W * dpr; cv.height = H * dpr; }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+  const nodes = (mapData && mapData.nodes) || [];
+  $("mapHint").classList.toggle("hidden", nodes.length > 0);
+  if (!nodes.length) return;
+  const pose = status.pose || [0, 0, 0];
+  const xs = nodes.map((n) => n[1]).concat([pose[0]]), ys = nodes.map((n) => n[2]).concat([pose[1]]);
+  const minX = Math.min(...xs), maxX = Math.max(...xs), minY = Math.min(...ys), maxY = Math.max(...ys);
+  const pad = 30, sc = Math.min((W - 2 * pad) / Math.max(1, maxX - minX), (H - 2 * pad) / Math.max(1, maxY - minY));
+  const ox = (W - (maxX - minX) * sc) / 2, oy = (H - (maxY - minY) * sc) / 2;
+  const P = (x, y) => [ox + (x - minX) * sc, oy + (y - minY) * sc];
+  const byId = new Map(nodes.map((n) => [n[0], n]));
+  const anchored = new Set(mapData.anchored || []);
+
+  // 1 m grid
+  ctx.strokeStyle = "#1b1f27"; ctx.lineWidth = 1;
+  for (let gx = Math.floor(minX); gx <= maxX + 1; gx++) { const [x] = P(gx, 0); ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke(); }
+  for (let gy = Math.floor(minY); gy <= maxY + 1; gy++) { const [, y] = P(0, gy); ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke(); }
+
+  for (const [a, b, loop] of mapData.edges) {
+    const na = byId.get(a), nb = byId.get(b); if (!na || !nb) continue;
+    ctx.strokeStyle = loop ? "rgba(79,140,255,.35)" : "#3a4458"; ctx.setLineDash(loop ? [3, 3] : []);
+    ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(...P(na[1], na[2])); ctx.lineTo(...P(nb[1], nb[2])); ctx.stroke();
+  }
+  ctx.setLineDash([]);
+  for (const n of nodes) {
+    ctx.fillStyle = anchored.has(n[3]) ? "#4f8cff" : "#f5a524";
+    ctx.beginPath(); ctx.arc(...P(n[1], n[2]), 2.5, 0, 7); ctx.fill();
+  }
+  const path = status.nav_path || [];
+  if (path.length > 1) {
+    ctx.strokeStyle = "#f2555a"; ctx.lineWidth = 3; ctx.beginPath();
+    path.forEach(([x, y], i) => (i ? ctx.lineTo(...P(x, y)) : ctx.moveTo(...P(x, y)))); ctx.stroke();
+  }
+  ctx.font = "12px system-ui"; ctx.textAlign = "center";
+  for (const r of mapData.rooms || []) {
+    const [x, y] = P(r.x, r.y), hl = naming && naming.id === r.id;
+    ctx.fillStyle = hl ? "rgba(245,165,36,.25)" : "rgba(255,255,255,.06)";
+    ctx.beginPath(); ctx.arc(x, y, hl ? 26 : 20, 0, 7); ctx.fill();
+    ctx.fillStyle = r.name ? "#e8eaf0" : "#8b93a5";
+    ctx.fillText(r.name || "?", x, y + 4);
+  }
+  const [px, py] = P(pose[0], pose[1]);
+  ctx.save(); ctx.translate(px, py); ctx.rotate(pose[2]);
+  ctx.fillStyle = "#35c48b"; ctx.beginPath(); ctx.moveTo(10, 0); ctx.lineTo(-6, -6); ctx.lineTo(-3, 0); ctx.lineTo(-6, 6); ctx.closePath(); ctx.fill();
+  ctx.restore();
+}
+addEventListener("resize", drawMap);
+
+$("scanManual").onclick = () => send({ type: "scan_start", auto: false });
+$("scanAuto").onclick = () => send({ type: "scan_start", auto: true });
+$("scanStop").onclick = () => send({ type: "scan_stop" });
+$("calibrate").onclick = () => {
+  if (confirm("The drone will spin in place until it sees the starting view again. Point it at something with texture (not a blank wall). Start?"))
+    send({ type: "calibrate" });
+};
+$("addPlace").onclick = () => { const n = prompt("Name for this spot:"); if (n) send({ type: "place_add", name: n }); };
+$("deleteMap").onclick = () => { if (confirm("Delete the whole map and all rooms? This cannot be undone.")) send({ type: "map_delete" }); };
+
+// ---------------- controls
+$("connBtn").onclick = () => send({ type: connected ? "disconnect" : "connect" });
+$("stopBtn").onclick = () => send({ type: "stop" });
+document.querySelectorAll("[data-mode]").forEach((el) => el.onclick = () => send({ type: "mode", mode: el.dataset.mode }));
+document.querySelectorAll("[data-cmd]").forEach((el) => el.onclick = () => send(JSON.parse(el.dataset.cmd)));
+for (const [id, out] of [["maxSpeed", "maxV"], ["maxTurn", "maxT"]])
+  $(id).oninput = () => $(out).textContent = $(id).value;
+
+// driving: keyboard + joystick -> continuous "move" commands (10 Hz)
+const held = new Set();
+let stick = null; // {x,y} in -1..1
+let wasMoving = false;
+
+function currentMove() {
+  const vmax = +$("maxSpeed").value, tmax = +$("maxTurn").value;
+  if (stick) return { speed: Math.round(-stick.y * vmax), turn: Math.round(stick.x * tmax) };
+  let f = 0, t = 0;
+  if (held.has("w")) f += 1; if (held.has("s")) f -= 1;
+  if (held.has("d")) t += 1; if (held.has("a")) t -= 1;
+  return { speed: f * vmax, turn: t * tmax };
+}
+
+setInterval(() => {
+  const m = currentMove();
+  const moving = m.speed !== 0 || m.turn !== 0;
+  if (moving) send({ type: "move", ...m });
+  else if (wasMoving) send({ type: "move", speed: 0, turn: 0 });
+  wasMoving = moving;
+}, 100);
+
+const KEYMAP = { arrowup: "w", arrowdown: "s", arrowleft: "a", arrowright: "d", w: "w", a: "a", s: "s", d: "d" };
+addEventListener("keydown", (e) => {
+  if (e.target.tagName === "INPUT") return;
+  const k = e.key.toLowerCase();
+  if (KEYMAP[k]) { held.add(KEYMAP[k]); e.preventDefault(); return; }
+  if (e.repeat) return;
+  const cmds = { " ": { type: "stop" }, j: { type: "jump", kind: "long" }, h: { type: "jump", kind: "high" },
+    "1": { type: "posture", name: "standing" }, "2": { type: "posture", name: "jumper" },
+    "3": { type: "posture", name: "kicker" }, r: { type: "animation", name: "spin" } };
+  if (cmds[k]) { send(cmds[k]); e.preventDefault(); }
+});
+addEventListener("keyup", (e) => { const k = KEYMAP[e.key.toLowerCase()]; if (k) held.delete(k); });
+addEventListener("blur", () => { held.clear(); stick = null; resetKnob(); });
+
+const stickEl = $("stick"), knob = $("knob");
+function resetKnob() { knob.style.transform = "translate(0,0)"; stickEl.classList.remove("drag"); }
+function stickMove(e) {
+  const r = stickEl.getBoundingClientRect(), R = r.width / 2 - 27;
+  let dx = e.clientX - (r.left + r.width / 2), dy = e.clientY - (r.top + r.height / 2);
+  const len = Math.hypot(dx, dy); if (len > R) { dx *= R / len; dy *= R / len; }
+  knob.style.transform = `translate(${dx}px, ${dy}px)`;
+  const x = dx / R, y = dy / R;
+  stick = { x: Math.abs(x) < 0.12 ? 0 : x, y: Math.abs(y) < 0.12 ? 0 : y };
+}
+stickEl.addEventListener("pointerdown", (e) => { stickEl.setPointerCapture(e.pointerId); stickEl.classList.add("drag"); stickMove(e); });
+stickEl.addEventListener("pointermove", (e) => { if (stickEl.classList.contains("drag")) stickMove(e); });
+for (const ev of ["pointerup", "pointercancel"]) stickEl.addEventListener(ev, () => { stick = null; resetKnob(); });
+
+// if the video stream drops, request it again
+$("video").onerror = () => setTimeout(() => $("video").src = "/video?" + Date.now(), 1000);
+openWs();
+loadMap();
+</script>
+</body>
+</html>
