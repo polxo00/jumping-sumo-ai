@@ -42,7 +42,8 @@ DEFAULT_CAL = {
 KEYFRAME_DIST = 0.30   # m between nodes
 KEYFRAME_TURN = 0.45   # rad between nodes when turning in place
 KEYFRAME_MAX_DT = 2.0  # s: add a node at least this often while moving
-MATCH_MIN = 25         # geometrically consistent ORB matches to accept "same place"
+CAL_TURN = 25         # turn command used to calibrate and to turn in place while navigating
+MATCH_MIN = 25        # geometrically consistent ORB matches to accept "same place"
 MATCH_STRONG = 50
 
 
@@ -539,14 +540,15 @@ class Navigator(Brain):
         err = wrap(math.atan2(dy, dx) - th)
         if abs(err) > 0.6:
             self.ramp.reset()
-            drone.move(0, TURN_SIGN * (35 if err > 0 else -35))  # face the next waypoint
+            # face the next waypoint, turning at the same rate used for calibration
+            drone.move(0, TURN_SIGN * (CAL_TURN if err > 0 else -CAL_TURN))
             return
         target = min(self.max_speed, 15 + dist * (40 if last else 80))
         if self.ahead > 0.85:
             target = 0           # something right in front: wait
         else:
             target *= 1 - 0.7 * self.ahead
-        drone.move(self.ramp.update(target), TURN_SIGN * clamp(err * 70, -40, 40))
+        drone.move(self.ramp.update(target), TURN_SIGN * clamp(err * 50, -CAL_TURN, CAL_TURN))
 
     def stop(self, drone):
         self.ramp.reset()
@@ -557,7 +559,7 @@ class TurnCalibrator(Brain):
     """Spins in place and uses the camera to time a full turn -> rad_per_s_per_unit."""
 
     name = "calibrate turning"
-    TURN = 40
+    TURN = CAL_TURN
 
     def __init__(self, cal, on_done):
         super().__init__()
