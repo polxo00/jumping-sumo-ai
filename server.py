@@ -26,6 +26,7 @@ from aiohttp import WSMsgType, web
 
 import brains
 import mapping
+import recorder
 import wifi
 from sumo import JumpingSumo
 
@@ -91,6 +92,7 @@ class DroneService:
         self.odom = mapping.Odometry(self.cal)
         self.fmap = mapping.FlatMap()
         self.pending_rooms = []      # new rooms waiting for a name
+        self.rec = None              # data recorder (datasets/) while recording
         self.last_nav_path = []
         # automatic WiFi (disabled when SUMO_IP points to a simulated drone)
         self.wifi_auto = "SUMO_IP" not in os.environ
@@ -100,11 +102,15 @@ class DroneService:
         self._searching_logged = False
         for target in (self._process_loop, self._link_loop, self._control_loop):
             threading.Thread(target=target, daemon=True).start()
+        # load YOLO in the background so the AI modes respond at once when selected
+        threading.Thread(target=brains.warm_up, daemon=True).start()
 
     # ---- helpers
     def log(self, text):
         self._ev_id += 1
         self.events.append({"id": self._ev_id, "t": time.strftime("%H:%M:%S"), "text": text})
+        if self.rec:
+            self.rec.event("log", text=text)
         print(f"[{time.strftime('%H:%M:%S')}] {text}", flush=True)
 
     @staticmethod
@@ -195,6 +201,9 @@ class DroneService:
         while True:
             d = self.drone
             self.odom.update(d)
+            if d is not None and self.rec:
+                self.rec.command(d._speed, d._turn, self.odom.pose(), self.mode_key, d.battery,
+                                 d.state.get("posture"))
             if d is not None:
                 b = self.brain
                 if (b is self.manual or getattr(b, "accepts_manual", False)) \
@@ -214,6 +223,8 @@ class DroneService:
     def _on_frame(self, jpeg, num):
         with self._lock:
             self._raw = (jpeg, num)
+        if self.rec:
+            self.rec.frame(jpeg, num)
 
     def _process_loop(self):
         shown, n, t0 = -1, 0, time.time()
@@ -307,6 +318,14 @@ class DroneService:
             self.odom.set(0, 0, 0)
             self.log("Map deleted")
             return
+        if t == "record_start":
+            if not self.rec:
+                self.rec = recorder.Recorder({"calibration": self.cal, "turn_sign": brains.TURN_SIGN})
+                self.log(f"Recording data to {self.rec.summary()['dir']}")
+            return
+        if t == "record_stop":
+            self.stop_recording()
+            return
         if t == "connect":
             self.auto_connect = True
             self.connect()
@@ -361,9 +380,19 @@ class DroneService:
             if b is not self.manual and not getattr(b, "accepts_manual", False):
                 self._set_mode("manual", self.manual)  # touching the controls stops the AI
             self.last_manual = time.time()
-            d.move(float(m.get("speed", 0)), float(m.get("turn", 0)) * brains.TURN_SIGN)
+            speed, turn = float(m.get("speed", 0)), float(m.get("turn", 0))
+            b = self.brain
+            if getattr(b, "hold_until", 0) > time.time():
+                d.stop()                      # scanning: holding still for a sharp picture
+                return
+            if hasattr(b, "max_speed") and b is not self.manual:
+                speed = brains.clamp(speed, -b.max_speed, b.max_speed)
+                turn = brains.clamp(turn, -b.max_turn, b.max_turn)
+            d.move(speed, turn * brains.TURN_SIGN)
         elif t == "jump":
             d.jump("high" if m.get("kind") == "high" else "long")
+            if self.rec:
+                self.rec.event("jump", kind=m.get("kind", "long"))
         elif t == "posture":
             d.posture(m.get("name", "standing"))
         elif t == "animation":
@@ -378,6 +407,12 @@ class DroneService:
                 path = os.path.join(CAPTURES, time.strftime("sumo_%Y%m%d_%H%M%S.jpg"))
                 cv2.imwrite(path, img)
                 self.log(f"Image saved to captures\\{os.path.basename(path)}")
+
+    def stop_recording(self):
+        rec, self.rec = self.rec, None
+        if rec:
+            s = rec.stop()
+            self.log(f"Recording saved: {s['dir']} ({s['seconds']} s, {s['frames']} frames, {s['mb']} MB)")
 
     def stop_all(self):
         self._set_mode("manual", self.manual)
@@ -405,6 +440,7 @@ class DroneService:
             "map_version": f"{len(self.fmap.nodes)}:{len(self.fmap.edges)}:{len(self.fmap.rooms)}:"
                            + "|".join(str(r.get('name')) for r in self.fmap.rooms),
             "pending_rooms": self.pending_rooms,
+            "recording": self.rec.summary() if self.rec else None,
             "events": list(self.events),
         }
 
@@ -518,6 +554,7 @@ def main():
 
     def on_console_close(event):
         if event in (2, 5, 6):  # close window, logoff, shutdown
+            svc.stop_recording()
             svc.auto_connect = False
             svc.disconnect("Server stopped")
             if svc.wifi_auto and svc.home_ssid:
@@ -537,6 +574,7 @@ def main():
             except OSError as e:
                 print(f"Port {port} is not available ({e}); trying the next one...", flush=True)
     finally:
+        svc.stop_recording()
         svc.auto_connect = False
         svc.disconnect("Server stopped")
         svc.restore_wifi()

@@ -13,3 +13,5 @@ certs/
 maps/
 # Saved camera images
 captures/
+# Recorded driving data (camera frames, commands)
+datasets/

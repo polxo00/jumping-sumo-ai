@@ -27,10 +27,10 @@ import time
 import cv2
 import numpy as np
 
-from brains import AvoidObstacles, Brain, ObstacleSensor, Ramp, TURN_SIGN, clamp, label
+from brains import Brain, ObstacleSensor, Ramp, TURN_SIGN, clamp, label, object_labels, yolo
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-MAP_DIR = os.path.join(HERE, "maps", "home")
+MAP_DIR = os.environ.get("SUMO_MAP_DIR") or os.path.join(HERE, "maps", "home")
 CAL_FILE = os.path.join(HERE, "maps", "calibration.json")
 
 DEFAULT_CAL = {
@@ -39,10 +39,27 @@ DEFAULT_CAL = {
     "camera_hfov_deg": 65.0,     # horizontal field of view of the camera
 }
 
+# Objects (YOLO / COCO names) that hint at what a room is, with a weight
+ROOM_HINTS = [
+    ("Kitchen", {"refrigerator": 3, "oven": 3, "microwave": 3, "toaster": 2, "sink": 1}),
+    ("Bathroom", {"toilet": 4, "sink": 1, "toothbrush": 2, "hair drier": 2}),
+    ("Bedroom", {"bed": 4}),
+    ("Living room", {"couch": 3, "tv": 2, "remote": 1}),
+    ("Dining room", {"dining table": 2}),
+    ("Office", {"laptop": 2, "keyboard": 2, "mouse": 1}),
+]
+IGNORED_LABELS = {"person"}
+
 KEYFRAME_DIST = 0.30   # m between nodes
 KEYFRAME_TURN = 0.45   # rad between nodes when turning in place
 KEYFRAME_MAX_DT = 2.0  # s: add a node at least this often while moving
-CAL_TURN = 25         # turn command used to calibrate and to turn in place while navigating
+CAL_TURN = 15         # turn command used to calibrate and to turn in place while navigating
+# Stop-and-go: the camera blurs while moving, so the drone moves in short pulses and only looks
+# when stopped and the image has settled.
+PULSE_TURN_T = 0.4    # s of turning per step
+HOP_T = 0.7           # s of driving forward per step while exploring
+SCAN_SPEED = 18       # speed command while exploring / scanning
+SETTLE_TIME = 0.7     # s to wait after stopping before using the image
 MATCH_MIN = 25        # geometrically consistent ORB matches to accept "same place"
 MATCH_STRONG = 50
 
@@ -190,10 +207,11 @@ class FlatMap:
         self.sessions.append(s)
         return s["id"]
 
-    def add_node(self, pose, session, frame, des, pts):
+    def add_node(self, pose, session, frame, des, pts, labels=()):
         with self.lock:
             i = len(self.nodes)
-            self.nodes.append({"id": i, "x": pose[0], "y": pose[1], "th": pose[2], "session": session})
+            self.nodes.append({"id": i, "x": pose[0], "y": pose[1], "th": pose[2], "session": session,
+                               "labels": sorted(labels)})
             self.des[i], self.pts[i] = des, pts
             os.makedirs(os.path.join(self.path, "thumbs"), exist_ok=True)
             cv2.imwrite(os.path.join(self.path, "thumbs", f"{i}.jpg"), cv2.resize(frame, (160, 120)))
@@ -294,7 +312,46 @@ class FlatMap:
                 rid = max([r["id"] for r in self.rooms] + [-1]) + 1
                 self.rooms.append({"id": rid, "name": None, "x": float(cx), "y": float(cy), "node": node})
                 new.append(rid)
+            self.suggest_names()
+            # new areas that look like the same kind of room and are close together: one room
+            merged = True
+            while merged:
+                merged = False
+                fresh = [r for r in self.rooms if r["id"] in new]
+                for a in fresh:
+                    for b in fresh:
+                        if a["id"] < b["id"] and a.get("suggestion") and a["suggestion"] == b.get("suggestion") \
+                                and math.hypot(a["x"] - b["x"], a["y"] - b["y"]) < 3.0:
+                            a["x"], a["y"] = (a["x"] + b["x"]) / 2, (a["y"] + b["y"]) / 2
+                            a["node"] = self.nearest_node(a["x"], a["y"], ids)
+                            self.rooms.remove(b)
+                            new.remove(b["id"])
+                            merged = True
+                            break
+                    if merged:
+                        break
+            self.suggest_names()
             return new
+
+    def suggest_names(self):
+        """Uses the objects the camera saw around each room to suggest a name (bed -> Bedroom...)."""
+        with self.lock:
+            if not self.rooms:
+                return
+            counts = {r["id"]: {} for r in self.rooms}
+            for i in self.anchored_ids():
+                n = self.nodes[i]
+                r = min(self.rooms, key=lambda r: (r["x"] - n["x"]) ** 2 + (r["y"] - n["y"]) ** 2)
+                for lab in n.get("labels", []):
+                    counts[r["id"]][lab] = counts[r["id"]].get(lab, 0) + 1
+            for r in self.rooms:
+                c = counts[r["id"]]
+                scores = {name: sum(w * min(c.get(lab, 0), 3) for lab, w in hints.items())
+                          for name, hints in ROOM_HINTS}
+                best = max(scores, key=scores.get)
+                r["suggestion"] = best if scores[best] >= 2 else None
+                r["objects"] = [lab for lab, _ in sorted(c.items(), key=lambda kv: -kv[1])
+                                if lab not in IGNORED_LABELS][:5]
 
     def add_room_here(self, name, x, y):
         with self.lock:
@@ -343,22 +400,27 @@ class Localizer:
 
 
 class MapScanner(Brain):
-    """Records nodes while driving. auto=True explores on its own (obstacle avoidance);
-    auto=False lets you drive with the keyboard/joystick while it records."""
+    """Records nodes while driving. auto=True explores on its own (see Explorer);
+    auto=False lets you drive with the keyboard/joystick while it records.
+    Every node also stores the objects YOLO saw there, used to suggest room names."""
 
     def __init__(self, fmap, odom, auto=False):
         super().__init__()
         self.fmap, self.odom, self.auto = fmap, odom, auto
         self.name = "scan (auto explore)" if auto else "scan (you drive)"
         self.accepts_manual = not auto
-        self.avoid = AvoidObstacles(max_speed=40) if auto else None
+        self.explorer = Explorer(self) if auto else None
         self.loc = Localizer(fmap, odom)
         self.session = None
         self.last_node = None
         self.last_pose = None
         self.last_t = 0.0
         self.added = 0
-        self.status = ""
+        self.seen = set()   # objects seen since the last node
+        self.last_new_ground = time.time()  # last time a node was added away from every other node
+        self.done = False
+        self.hold_until = 0.0              # manual scan: drone held still until this time
+        self.max_speed, self.max_turn = 25, CAL_TURN  # manual driving limits while scanning
 
     def begin(self, frame):
         des, pts = FEATURES.compute(frame)
@@ -381,16 +443,34 @@ class MapScanner(Brain):
     def step(self, frame, drone):
         if self.session is None:
             self.begin(frame)
-        if self.auto:
-            frame = self.avoid.step(frame, drone)
-
-        x, y, th = self.odom.pose()
         now = time.time()
-        moved = self.last_pose is None or math.hypot(x - self.last_pose[0], y - self.last_pose[1]) > KEYFRAME_DIST \
-            or abs(wrap(th - self.last_pose[2])) > KEYFRAME_TURN \
-            or (now - self.last_t > KEYFRAME_MAX_DT and (drone._speed or drone._turn))
-        if moved and now - drone.last_jump > 1.5:
-            self._keyframe(frame, (x, y, th), now)
+        if self.explorer:
+            # the explorer moves in stop-and-go steps and hands over a sharp image after each one
+            frame = self.explorer.step(frame, drone)
+            if self.explorer.want_keyframe:
+                self.explorer.want_keyframe = False
+                self.seen |= self.explorer.sensor.last_labels
+                x, y, th = self.odom.pose()
+                if self.last_pose is None \
+                        or math.hypot(x - self.last_pose[0], y - self.last_pose[1]) > KEYFRAME_DIST \
+                        or abs(wrap(th - self.last_pose[2])) > 0.75:
+                    self._keyframe(self.explorer.sharp_frame, (x, y, th), now)
+            self.done = self.explorer.done
+        else:
+            # manual scan: after moving a bit, hold the drone still, let the image settle, then record
+            x, y, th = self.odom.pose()
+            moved = self.last_pose is None \
+                or math.hypot(x - self.last_pose[0], y - self.last_pose[1]) > KEYFRAME_DIST \
+                or abs(wrap(th - self.last_pose[2])) > KEYFRAME_TURN \
+                or (now - self.last_t > KEYFRAME_MAX_DT and (drone._speed or drone._turn))
+            if moved and not self.hold_until and now - drone.last_jump > 1.5:
+                self.hold_until = now + SETTLE_TIME
+                drone.stop()
+            if self.hold_until and now >= self.hold_until:
+                self.hold_until = 0.0
+                self._keyframe(frame, self.odom.pose(), now)
+            if self.hold_until:
+                label(frame, "HOLD ON: taking a still picture...", y=100, color=(0, 200, 255))
 
         sess = self.fmap.sessions[self.session]
         label(frame, f"SCANNING  nodes +{self.added}  total {len(self.fmap.nodes)}"
@@ -398,19 +478,36 @@ class MapScanner(Brain):
               y=75 if self.auto else 50, color=(255, 200, 0))
         return frame
 
+    def tick(self, drone):
+        if self.explorer:
+            self.explorer.tick(drone)
+            self.done = self.explorer.done
+
     def _keyframe(self, frame, pose, now):
         des, pts = FEATURES.compute(frame)
         if des is None:
             return  # too dark / blurry
+        if not self.explorer:  # manual scan: look for objects only at nodes (saves CPU)
+            self.seen |= object_labels(yolo()(frame, imgsz=320, conf=0.35, verbose=False)[0])
+        labels, self.seen = self.seen, set()
         sess = self.fmap.sessions[self.session]
         # ignore only this scan's latest nodes (we are obviously next to them)
         mine = [n["id"] for n in self.fmap.nodes if n["session"] == self.session]
         recent = set(mine[-15:])
-        node_id, n_match, dx = self.fmap.localize(des, pts, exclude=recent)
+        candidates = None   # unanchored scan: search the whole known map
+        if sess["anchored"]:  # we know roughly where we are: only look at nearby places
+            candidates = [i for i in self.fmap.anchored_ids()
+                          if math.hypot(self.fmap.nodes[i]["x"] - pose[0], self.fmap.nodes[i]["y"] - pose[1]) < 3.0]
+        node_id, n_match, dx = self.fmap.localize(des, pts, candidates=candidates, exclude=recent)
+        far = not self.fmap.nodes or min(math.hypot(n["x"] - pose[0], n["y"] - pose[1])
+                                         for n in self.fmap.nodes) > 0.4
+        if node_id is None and far:
+            # neither the camera nor the position says we have been here: new ground
+            self.last_new_ground = now
 
         if node_id is not None and not sess["anchored"]:
             # first contact with the known map: move this whole session into the map frame
-            i = self.fmap.add_node(pose, self.session, frame, des, pts)
+            i = self.fmap.add_node(pose, self.session, frame, des, pts, labels)
             if self.last_node is not None:
                 self.fmap.add_edge(self.last_node, i)
             target = self.fmap.node(node_id)
@@ -426,7 +523,7 @@ class MapScanner(Brain):
             if node_id is not None:  # loop closure inside the known map: remove drift
                 self.loc.correct(node_id, n_match, dx, frame.shape[1])
                 pose = self.odom.pose()
-            i = self.fmap.add_node(pose, self.session, frame, des, pts)
+            i = self.fmap.add_node(pose, self.session, frame, des, pts, labels)
             if self.last_node is not None:
                 self.fmap.add_edge(self.last_node, i)
             if node_id is not None:
@@ -435,8 +532,6 @@ class MapScanner(Brain):
         self.last_pose, self.last_t = self.odom.pose(), now
 
     def stop(self, drone):
-        if self.avoid:
-            self.avoid.stop(drone)
         drone.stop()
 
     def finish(self):
@@ -450,7 +545,7 @@ class Navigator(Brain):
     """Drives to a room following the stored graph. tick() runs the control loop (also without
     camera); step() uses the camera to recognise places and to slow down near obstacles."""
 
-    def __init__(self, fmap, odom, room, use_camera=True, max_speed=45):
+    def __init__(self, fmap, odom, room, use_camera=True, max_speed=25):
         super().__init__()
         self.fmap, self.odom, self.room = fmap, odom, room
         self.name = f"go to {room.get('name') or 'room'}"
@@ -555,52 +650,301 @@ class Navigator(Brain):
         drone.stop()
 
 
+class Pulser:
+    """Stop-and-go motion: move for a short time, stop, wait until the camera image is still.
+    The Jumping Sumo camera blurs a lot while moving, so every observation is taken stopped."""
+
+    def __init__(self):
+        self.phase = "idle"    # idle -> moving -> settling -> ready
+        self.until = 0.0
+
+    def start(self, drone, speed, turn, seconds):
+        drone.move(speed, TURN_SIGN * turn)
+        self.phase, self.until = "moving", time.time() + seconds
+
+    def update(self, drone):
+        """Call every frame. Returns True once, when the image has settled after the movement."""
+        now = time.time()
+        if self.phase == "moving" and now >= self.until:
+            drone.stop()
+            self.phase, self.until = "settling", now + SETTLE_TIME
+        elif self.phase == "settling" and now >= self.until:
+            self.phase = "ready"
+            return True
+        elif self.phase == "moving":
+            pass
+        return False
+
+    @property
+    def busy(self):
+        return self.phase in ("moving", "settling")
+
+
 class TurnCalibrator(Brain):
-    """Spins in place and uses the camera to time a full turn -> rad_per_s_per_unit."""
+    """Turns in small steps (pulse, stop, look) until the camera sees the starting view again.
+    Angle per pulse -> rad_per_s_per_unit, valid for the same pulsed turns used while exploring."""
 
     name = "calibrate turning"
-    TURN = CAL_TURN
+    MAX_PULSES = 90
 
     def __init__(self, cal, on_done):
         super().__init__()
         self.cal, self.on_done = cal, on_done
+        self.hfov = math.radians(cal.get("camera_hfov_deg", 65.0))
+        self.pulser = Pulser()
         self.ref = None
-        self.t0 = None
-        self.best = (0, 0.0)
-        self.left_start = False  # the starting view has gone out of sight
+        self.pulses = 0
+        self.best = (0, 0, 0.0)   # (matches, pulses, dx)
+        self.left_start = False   # the starting view has gone out of sight
         self.done = False
 
     def step(self, frame, drone):
         if self.done:
             return frame
-        now = time.time()
-        des, pts = FEATURES.compute(frame)
         if self.ref is None:
+            des, pts = FEATURES.compute(frame)
             if des is None:
                 label(frame, "Calibration: point the drone at something with texture", color=(0, 0, 255))
                 return frame
-            self.ref, self.t0 = (des, pts), now
-        drone.move(0, TURN_SIGN * self.TURN)
-        elapsed = now - self.t0
-        if elapsed > 0.5 and des is not None:
-            n, _ = FEATURES.match(des, pts, *self.ref)
-            if not self.left_start:
-                self.left_start = n < MATCH_MIN // 2
-            elif n > self.best[0]:
-                self.best = (n, elapsed)
-            elif self.best[0] >= MATCH_MIN and n < self.best[0] * 0.6:
-                rate = 2 * math.pi / (self.best[1] * self.TURN)
-                self.cal["rad_per_s_per_unit"] = rate
-                save_calibration(self.cal)
-                self._end(drone, f"Calibration done: a full turn takes {self.best[1]:.2f}s at turn "
-                                 f"{self.TURN} ({rate:.4f} rad/s per unit)")
-        if elapsed > 20:
-            self._end(drone, "Calibration failed: never saw the starting view again")
-        label(frame, f"CALIBRATING TURN  {elapsed:.1f}s  best match {self.best[0]}", color=(255, 200, 0))
+            self.ref = (des, pts)
+            self.pulser.start(drone, 0, CAL_TURN, PULSE_TURN_T)
+            self.pulses = 1
+        elif self.pulser.update(drone):
+            self._look(frame, drone)
+            if not self.done:
+                self.pulser.start(drone, 0, CAL_TURN, PULSE_TURN_T)
+                self.pulses += 1
+        label(frame, f"CALIBRATING TURN  step {self.pulses}  best match {self.best[0]}"
+                     f"  {'(image settling)' if self.pulser.phase == 'settling' else ''}", color=(255, 200, 0))
         return frame
+
+    def _look(self, frame, drone):
+        des, pts = FEATURES.compute(frame)
+        n, dx = FEATURES.match(des, pts, *self.ref) if des is not None else (0, 0.0)
+        if not self.left_start:
+            if self.pulses >= 6 and n >= MATCH_MIN and abs(dx) < 20:
+                return self._end(drone, "Calibration failed: the drone does not seem to be turning "
+                                        "(turn power too low for this floor?)")
+            self.left_start = n < MATCH_MIN // 2
+        elif n > self.best[0]:
+            self.best = (n, self.pulses, dx)
+        elif self.best[0] >= MATCH_MIN and n < self.best[0] * 0.7:
+            # peak passed: full turn = 2*pi, corrected by how far the view is still shifted
+            _, k, dx_best = self.best
+            angle = 2 * math.pi - dx_best * self.hfov / frame.shape[1]
+            per_pulse = angle / k
+            rate = per_pulse / (PULSE_TURN_T * CAL_TURN)
+            self.cal["rad_per_s_per_unit"] = rate
+            save_calibration(self.cal)
+            return self._end(drone, f"Calibration done: {k} steps for a full turn "
+                                    f"({math.degrees(per_pulse):.0f} deg per step)")
+        if self.pulses >= self.MAX_PULSES:
+            self._end(drone, "Calibration failed: never saw the starting view again")
 
     def _end(self, drone, msg):
         drone.stop()
         self.done = True
         self.log(msg)
         self.on_done()
+
+
+class Explorer:
+    """
+    Autonomous exploration for MapScanner(auto=True), everything in slow stop-and-go steps:
+
+      look    turn 360 deg in small steps; after each step, with the image still, measure free space
+              (camera + YOLO obstacle sensor) in that direction and store a map node
+      choose  pick the free direction that leads furthest from places already visited (frontier)
+      turn    turn towards it in small steps
+      drive   short hops forward (stop and check after each hop) for up to ~1.5 m, then look again
+      goto    nothing new around: go back along the map to the nearest spot with unexplored directions
+      done    no frontiers left anywhere -> the scan ends and rooms are proposed
+    """
+
+    BINS = 12
+    LEG = 1.5            # m driven before looking around again
+    FREE_MIN = 0.75      # 1 - obstacle closeness needed to pick a direction (stricter than STOP_CLOSE,
+                         # so the drone can really drive some distance that way)
+    STOP_CLOSE = 0.5     # obstacle closeness that ends a drive leg
+    AHEAD = 0.7          # m: the point checked for novelty in each direction (must be reachable)
+    NOVELTY_MIN = 0.45   # m: a direction is new if that point is this far from every node
+    NO_NEW_GROUND = 240  # s without reaching new ground -> exploration is complete
+    MAX_TIME = 30 * 60   # s: hard limit for one exploration (battery, safety)
+
+    def __init__(self, scanner):
+        self.sc, self.fmap, self.odom = scanner, scanner.fmap, scanner.odom
+        self.sensor = ObstacleSensor()
+        self.pulser = Pulser()
+        self.lookpoints = []
+        self.state = None
+        self.done = False
+        self.want_keyframe = False
+        self.sharp_frame = None
+        self.nav = None
+        self.target_bearing = None
+        self.target_lp = None
+        self.last_close = {"left": 0, "center": 0, "right": 0}
+        self.blocked = []   # (x, y, bearing): directions that were blocked right away from that spot
+        self.started = time.time()
+        self._enter("look")
+
+    # ---- helpers
+    def _enter(self, state):
+        self.state, self.t_state = state, time.time()
+        x, y, th = self.odom.pose()
+        if state == "look":
+            self.spun, self.prev_th = 0.0, th
+            self.free = [[] for _ in range(self.BINS)]
+            self.first_sample = True
+        elif state == "drive":
+            self.leg_start = (x, y)
+
+    def _bin(self, th):
+        return int((th % (2 * math.pi)) / (2 * math.pi) * self.BINS) % self.BINS
+
+    def _novelty(self, px, py):
+        nodes = self.fmap.nodes
+        if not nodes:
+            return 10.0
+        return min(math.hypot(n["x"] - px, n["y"] - py) for n in nodes)
+
+    def _was_blocked(self, x, y, bearing):
+        return any(math.hypot(bx - x, by - y) < 0.6 and abs(wrap(bb - bearing)) < 0.5
+                   for bx, by, bb in self.blocked)
+
+    def _finish(self, msg):
+        self.done = True
+        self.sc.log(msg)
+
+    def _turn_pulse(self, err):
+        """Pulse length for a turn of err radians (shorter when close)."""
+        rate = self.odom.cal["rad_per_s_per_unit"] * CAL_TURN
+        return clamp(abs(err) / max(rate, 1e-3), 0.12, PULSE_TURN_T)
+
+    # ---- per frame (camera)
+    def step(self, frame, drone):
+        now = time.time()
+        if drone.battery is not None and drone.battery < 12 and not self.done:
+            self._finish("Battery low: exploration stopped")
+        if self.done:
+            drone.stop()
+            return frame
+        if now - self.sc.last_new_ground > self.NO_NEW_GROUND:
+            self._finish("Exploration complete: no new ground found in the last minutes")
+            drone.stop()
+            return frame
+        if now - self.started > self.MAX_TIME:
+            self._finish("Exploration stopped after 30 minutes: scan again to extend the map")
+            drone.stop()
+            return frame
+        if self.state == "goto":
+            frame = self.nav.step(frame, drone)
+            label(frame, "EXPLORING: going back to an unexplored spot", y=100, color=(255, 200, 0))
+            return frame
+
+        settled = self.pulser.update(drone)
+        if settled or (not self.pulser.busy and self.pulser.phase == "idle"):
+            self.sharp_frame = frame.copy()
+            close, _ = self.sensor.assess(frame)
+            self.last_close = close
+            self.want_keyframe = True
+            self.pulser.phase = "idle"
+            self._decide(close, drone)
+        label(frame, f"EXPLORING: {self.state}  free ahead {1 - self.last_close['center']:.2f}"
+                     f"{'  (image settling)' if self.pulser.phase == 'settling' else ''}",
+              y=100, color=(255, 200, 0))
+        return frame
+
+    def _decide(self, close, drone):
+        """Called with a still, sharp image after every step."""
+        x, y, th = self.odom.pose()
+        st = self.state
+        if st == "look":
+            if not self.first_sample:
+                self.spun += abs(wrap(th - self.prev_th))
+            self.first_sample, self.prev_th = False, th
+            self.free[self._bin(th)].append(1 - close["center"])
+            if self.spun >= 2 * math.pi or time.time() - self.t_state > 120:
+                self._choose(x, y, th)
+            else:
+                self.pulser.start(drone, 0, CAL_TURN, PULSE_TURN_T)
+        elif st == "turn":
+            err = wrap(self.target_bearing - th)
+            if abs(err) < 0.2:
+                self._enter("drive")
+                self._decide(close, drone)
+            elif time.time() - self.t_state > 60:
+                self._enter("look")
+                self.pulser.start(drone, 0, CAL_TURN, PULSE_TURN_T)
+            else:
+                self.pulser.start(drone, 0, CAL_TURN if err > 0 else -CAL_TURN, self._turn_pulse(err))
+        elif st == "drive":
+            travelled = math.hypot(x - self.leg_start[0], y - self.leg_start[1])
+            if close["center"] > self.STOP_CLOSE or travelled >= self.LEG:
+                if travelled < 0.3:  # blocked almost at once: never try this direction from here again
+                    self.blocked.append((self.leg_start[0], self.leg_start[1], self.target_bearing))
+                self._enter("look")
+                self.pulser.start(drone, 0, CAL_TURN, PULSE_TURN_T)
+            else:
+                steer = clamp(wrap(self.target_bearing - th) * 20 + (close["left"] - close["right"]) * 15, -10, 10)
+                self.pulser.start(drone, SCAN_SPEED, steer, HOP_T)
+
+    def _choose(self, x, y, th):
+        free = [sum(v) / len(v) if v else 0.0 for v in self.free]
+        cands = []
+        for b in range(self.BINS):
+            if free[b] < self.FREE_MIN:
+                continue
+            bearing = wrap((b + 0.5) * 2 * math.pi / self.BINS)
+            if self._was_blocked(x, y, bearing):
+                continue
+            nov = self._novelty(x + self.AHEAD * math.cos(bearing), y + self.AHEAD * math.sin(bearing))
+            if nov >= self.NOVELTY_MIN:
+                cands.append((bearing, free[b], nov))
+        lp = {"x": x, "y": y, "node": self.sc.last_node, "frontiers": [c[0] for c in cands]}
+        self.lookpoints.append(lp)
+        if cands:
+            best = max(cands, key=lambda c: c[1] * 0.5 + min(c[2], 2.0) + 0.3 * math.cos(wrap(c[0] - th)))
+            lp["frontiers"].remove(best[0])
+            self.target_bearing = best[0]
+            self.sc.log(f"Exploring: {len(cands)} new directions here, heading {math.degrees(best[0]):.0f} deg")
+            self._enter("turn")
+        else:
+            self._go_to_frontier()
+
+    def _go_to_frontier(self):
+        x, y, _ = self.odom.pose()
+        best = None
+        for lp in self.lookpoints:
+            lp["frontiers"] = [b for b in lp["frontiers"]
+                               if self._novelty(lp["x"] + self.AHEAD * math.cos(b),
+                                                lp["y"] + self.AHEAD * math.sin(b)) >= self.NOVELTY_MIN
+                               and not self._was_blocked(lp["x"], lp["y"], b)]
+            if lp["frontiers"] and lp["node"] is not None:
+                d = math.hypot(lp["x"] - x, lp["y"] - y)
+                if best is None or d < best[0]:
+                    best = (d, lp)
+        if best is None:
+            self._finish("Exploration complete: no unexplored directions left")
+            return
+        self.target_lp = best[1]
+        self.nav = Navigator(self.fmap, self.odom, {"node": self.target_lp["node"], "name": "unexplored spot"},
+                             use_camera=True, max_speed=SCAN_SPEED)
+        self.nav.log = self.sc.log
+        self.sc.log("Exploring: nothing new here, going back to a spot with unexplored directions")
+        self._enter("goto")
+
+    # ---- control loop (also runs without camera)
+    def tick(self, drone):
+        if self.state != "goto" or self.done:
+            return
+        self.nav.tick(drone)
+        if self.nav.done:
+            lp = self.target_lp
+            if (self.nav.result or "").startswith("Arrived") and lp["frontiers"]:
+                self.target_bearing = lp["frontiers"].pop(0)
+                self._enter("turn")
+            else:
+                lp["frontiers"] = []          # unreachable: forget it
+                self._enter("look")
+            self.pulser.phase = "idle"

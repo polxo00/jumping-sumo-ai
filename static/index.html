@@ -107,6 +107,7 @@
       <h1>Jumping Sumo</h1>
       <span class="pill" id="conn"><span class="dot"></span><span id="connText">Disconnected</span></span>
       <span class="spacer"></span>
+      <button class="btn small" id="recBtn" title="Record camera, commands and events to datasets/ for later learning">● Record data</button>
       <button class="btn small" id="connBtn">Connect</button>
     </header>
     <div class="video">
@@ -126,7 +127,7 @@
     <div class="card">
       <h2>Flat map <span class="spacer"></span>
         <button class="btn small" id="scanManual">Scan · I drive</button>
-        <button class="btn small" id="scanAuto">Scan · auto explore</button>
+        <button class="btn small" id="scanAuto" title="Slow stop-and-go: looks around, picks unexplored directions, comes back when done">Scan · auto explore</button>
         <button class="btn small danger hidden" id="scanStop">Stop scan</button>
       </h2>
       <div class="mapwrap">
@@ -243,6 +244,11 @@ function render(s) {
   $("conn").classList.toggle("on", connected);
   $("connText").textContent = connected ? "Connected" + (s.wifi ? ` · ${s.wifi}` : "") : (s.wifi || "Disconnected");
   $("connBtn").textContent = connected ? "Disconnect" : "Connect";
+  const rec = s.recording;
+  $("recBtn").classList.toggle("danger", !!rec);
+  $("recBtn").textContent = rec
+    ? `■ Stop · ${Math.floor(rec.seconds / 60)}:${String(rec.seconds % 60).padStart(2, "0")} · ${rec.mb} MB`
+    : "● Record data";
   const b = s.battery;
   $("batText").textContent = b == null ? "—" : b + "%";
   $("batBar").style.width = (b ?? 0) + "%";
@@ -287,7 +293,8 @@ function renderRooms() {
     row.className = "room";
     const name = document.createElement("span");
     name.className = "name" + (r.name ? "" : " unnamed");
-    name.textContent = r.name || "Unnamed room";
+    name.textContent = r.name || (r.suggestion ? `${r.suggestion}?` : "Unnamed room");
+    if ((r.objects || []).length) name.title = "Seen here: " + r.objects.join(", ");
     const go = Object.assign(document.createElement("button"), { className: "btn small primary", textContent: "Go" });
     go.onclick = () => send({ type: "goto", id: r.id, camera: $("useCamera").checked });
     const ren = Object.assign(document.createElement("button"), { className: "btn small", textContent: "Rename", title: "Rename" });
@@ -308,9 +315,11 @@ function askNames() {
 
 function openNaming(r, isNew = false) {
   naming = r;
-  $("nameInfo").textContent = isNew ? "The scan found a new area. What is this room?" : "Rename this room.";
+  const seen = (r.objects || []).length ? ` The camera saw: ${r.objects.join(", ")}.` : "";
+  const sug = r.suggestion ? ` Suggested: ${r.suggestion}.` : "";
+  $("nameInfo").textContent = (isNew ? "The scan found a new area. What is this room?" : "Rename this room.") + seen + sug;
   $("nameThumb").src = `/api/thumb/${r.node}?v=${Date.now()}`;
-  $("nameInput").value = r.name || "";
+  $("nameInput").value = r.name || r.suggestion || "";
   $("nameModal").classList.remove("hidden");
   setTimeout(() => $("nameInput").focus(), 50);
   drawMap();
@@ -385,6 +394,7 @@ $("deleteMap").onclick = () => { if (confirm("Delete the whole map and all rooms
 
 // ---------------- controls
 $("connBtn").onclick = () => send({ type: connected ? "disconnect" : "connect" });
+$("recBtn").onclick = () => send({ type: status.recording ? "record_stop" : "record_start" });
 $("stopBtn").onclick = () => send({ type: "stop" });
 document.querySelectorAll("[data-mode]").forEach((el) => el.onclick = () => send({ type: "mode", mode: el.dataset.mode }));
 document.querySelectorAll("[data-cmd]").forEach((el) => el.onclick = () => send(JSON.parse(el.dataset.cmd)));

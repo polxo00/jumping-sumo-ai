@@ -21,6 +21,13 @@ Everything runs locally on Windows. No cloud services and no API keys.
   obstacles, and backs up if it gets stuck.
 - **Flat map** (`mapping.py`): scan your home while you drive (or let it explore on its own), name the
   rooms it finds and send the drone to any of them with one click.
+  - **Slow stop-and-go**: the Jumping Sumo camera blurs a lot while moving, so scanning, exploring and
+    calibration move in short pulses, stop, wait for a still image and only then look.
+  - **Auto explore** uses the camera and AI: it turns 360° in small steps measuring free space
+    (YOLO + floor texture), drives towards directions that lead to unvisited places, goes back along the
+    map to spots with unexplored directions, and stops by itself when nothing is left.
+  - **Room names are suggested** from the objects YOLO sees (bed → Bedroom, fridge/oven → Kitchen,
+    toilet → Bathroom, sofa/TV → Living room…). You confirm or change them.
   - Scans can be repeated to extend the map (e.g. a door was closed the first time): a new scan recognises
     known places and is merged into the existing map automatically.
   - Navigation follows the recorded graph using dead reckoning and corrects drift whenever the camera
@@ -57,9 +64,12 @@ Mark only the drone's network as private (Settings → Network → the JumpingSu
 
 ## Mapping your home
 
-1. Optional but recommended: **Calibrate turning** (the drone spins once and times a full turn with the camera).
-2. **Scan · I drive** and drive slowly through the rooms, or **Scan · auto explore**.
-3. **Stop scan**. The app groups the visited places into rooms and asks you to name each new one.
+1. Recommended: **Calibrate turning**. The drone turns in small steps, pointed at something with texture,
+   until the camera sees the starting view again, and stores how much each step turns.
+2. **Scan · auto explore** and let it work (it is slow on purpose), or **Scan · I drive**: speed is limited
+   and every ~30 cm the drone holds still for a moment to take a sharp picture.
+3. Auto explore stops by itself when everything reachable is explored; otherwise press **Stop scan**.
+   The app groups the visited places into rooms and asks you to name each new one, with a suggestion.
 4. Press **Go** next to a room.
 5. Scan again any time to add areas. Start from somewhere already mapped, or the new part will be joined as
    soon as the drone passes a known place.

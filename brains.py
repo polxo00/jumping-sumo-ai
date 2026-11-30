@@ -42,6 +42,20 @@ def yolo():
         return _yolo
 
 
+def warm_up():
+    """Loads YOLO and runs one inference on a blank image: the first inference imports more modules and
+    takes several seconds on a slow CPU, so do it in the background before any AI mode is used."""
+    yolo()(np.zeros((480, 640, 3), np.uint8), imgsz=320, verbose=False)
+
+
+def object_labels(res, min_conf=0.45):
+    """Names of the objects in a YOLO result (e.g. {"bed", "tv"})."""
+    if res.boxes is None or not len(res.boxes):
+        return set()
+    cls, conf = res.boxes.cls.cpu().numpy(), res.boxes.conf.cpu().numpy()
+    return {res.names[int(c)] for c, p in zip(cls, conf) if p >= min_conf}
+
+
 def clamp(v, lo, hi):
     return max(lo, min(hi, v))
 
@@ -101,6 +115,7 @@ class ObstacleSensor:
 
     def __init__(self):
         self.baseline = None  # learned edge density of the free floor
+        self.last_labels = set()  # names of the objects YOLO saw in the last frame
 
     def assess(self, frame, draw=True):
         h, w = frame.shape[:2]
@@ -110,6 +125,7 @@ class ObstacleSensor:
         # --- YOLO objects
         res = yolo()(frame, imgsz=320, conf=0.35, verbose=False)[0]
         boxes = res.boxes.xyxy.cpu().numpy() if res.boxes is not None else np.empty((0, 4))
+        self.last_labels = object_labels(res)
         obj = {k: 0.0 for k in zones}
         for b in boxes:
             near_bottom = clamp((b[3] / h - self.HORIZON) / 0.45, 0, 1)
@@ -148,63 +164,81 @@ class ObstacleSensor:
 
 
 # ======================================================================================
+STEP_SETTLE = 0.7   # s to wait after stopping before trusting the camera image
+STEP_TURN = 15      # turn command for small turning steps
+
+
 class AvoidObstacles(Brain):
+    """Drives on its own in slow stop-and-go steps: stop, let the image settle, look, then make one
+    short move. The hop is longer when the way ahead is clear and shorter close to an object."""
+
     name = "avoid obstacles"
 
-    def __init__(self, max_speed=55, min_speed=12):
+    def __init__(self, max_speed=22, min_speed=10, max_hop=0.8, min_hop=0.3):
         super().__init__()
         self.sensor = ObstacleSensor()
-        self.ramp = Ramp()
         self.max_speed, self.min_speed = max_speed, min_speed
-        self.prev_small = None
-        self.still_since = None
-        self.escape_until = 0.0
-        self.escape_turn = 50
+        self.max_hop, self.min_hop = max_hop, min_hop
+        self.phase, self.until = "settle", time.time() + STEP_SETTLE
+        self.last_action = None
+        self.before_hop = None      # still image taken before the last forward hop
+        self.escape = []            # queued (speed, turn, seconds) moves to get unstuck
+        self.status = ""
 
     def stop(self, drone):
-        self.ramp.reset()
+        self.phase, self.until = "settle", time.time() + STEP_SETTLE
+        self.escape = []
         drone.stop()
+
+    def _move(self, drone, speed, turn, seconds, action):
+        drone.move(speed, TURN_SIGN * turn)
+        self.phase, self.until, self.last_action = "move", time.time() + seconds, action
 
     def step(self, frame, drone):
         now = time.time()
-
-        # 1) escape manoeuvre in progress (back up, then turn)
-        if now < self.escape_until:
-            backing = now < self.escape_until - 0.6
-            drone.move(-35 if backing else 0, TURN_SIGN * self.escape_turn)
-            self.ramp.reset()
-            label(frame, "STUCK -> backing up and turning", color=(0, 0, 255))
+        if self.phase == "move":
+            if now >= self.until:
+                drone.stop()
+                self.phase, self.until = "settle", now + STEP_SETTLE
+            label(frame, self.status, color=(0, 200, 255))
+            return frame
+        if self.phase == "settle" and now < self.until:
+            label(frame, self.status + "  (image settling)", color=(0, 200, 255))
             return frame
 
+        # still and sharp: look and decide the next step
+        if self.escape:
+            self._move(drone, *self.escape.pop(0), action="escape")
+            self.status = "STUCK -> backing up and turning"
+            return frame
+
+        small = cv2.resize(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (80, 60))
         close, _ = self.sensor.assess(frame)
         c, l, r = close["center"], close["left"], close["right"]
+        away = 1 if l > r else -1   # turn right (+) when the left side is more blocked
 
-        # 2) stuck: driving forward but the image does not change
-        small = cv2.resize(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (80, 60))
-        if self.prev_small is not None and self.ramp.value > 15:
-            if float(np.mean(cv2.absdiff(small, self.prev_small))) < 2.0:
-                self.still_since = self.still_since or now
-                if now - self.still_since > 1.5:
-                    self.escape_turn = 50 if l > r else -50
-                    self.escape_until = now + 1.4
-                    self.still_since = None
-            else:
-                self.still_since = None
-        self.prev_small = small
+        # stuck: after a forward hop the view did not change at all
+        if self.last_action == "hop" and self.before_hop is not None \
+                and float(np.mean(cv2.absdiff(small, self.before_hop))) < 2.0:
+            self.escape = [(-15, 0, 0.8), (0, STEP_TURN * away, 0.6)]
+            self.before_hop = None
+            self._move(drone, *self.escape.pop(0), action="escape")
+            self.status = "STUCK -> backing up and turning"
+            return frame
 
-        # 3) speed proportional to free space ahead, steering away from the closer side
-        if c > 0.8:
-            target, turn = 0, (45 if l > r else -45)
-            state, color = "BLOCKED -> turning", (0, 0, 255)
+        if c > 0.7:
+            self._move(drone, 0, STEP_TURN * away, 0.4, "turn")
+            self.status, color = f"BLOCKED (ahead {c:.2f}) -> turning", (0, 0, 255)
         else:
-            free = 1 - c / 0.8
-            target = self.min_speed + (self.max_speed - self.min_speed) * free ** 1.3
-            turn = clamp((l - r) * 60, -40, 40)
+            free = 1 - c / 0.7
+            speed = self.min_speed + (self.max_speed - self.min_speed) * free
+            hop = self.min_hop + (self.max_hop - self.min_hop) * free
+            steer = clamp((l - r) * 25, -STEP_TURN, STEP_TURN)
+            self.before_hop = small
+            self._move(drone, speed, steer, hop, "hop")
             state = "clear" if c < 0.25 else "slowing down"
-            color = (0, 255, 0) if c < 0.25 else (0, 200, 255)
-        speed = self.ramp.update(target)
-        drone.move(speed, TURN_SIGN * turn)
-        label(frame, f"{state}  ahead {c:.2f}  speed {speed:.0f}  turn {turn:+.0f}", color=color)
+            self.status, color = f"{state}  ahead {c:.2f}  hop {speed:.0f} x {hop:.1f}s", (0, 255, 0)
+        label(frame, self.status, color=color)
         return frame
 
 
